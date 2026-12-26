@@ -1,5 +1,5 @@
 // ============================================
-// Rate Limiters — Bond (Fixed)
+// Rate Limiters — COMPLETE
 // ============================================
 
 const rateLimit = require('express-rate-limit');
@@ -7,9 +7,15 @@ const config = require('../config');
 const { logWarn } = require('../utils/logger');
 
 // ============================================
-// Build limiter
+// Helper: build limiter
 // ============================================
-const buildLimiter = ({ windowMs, max, message, keyGenerator, skip }) => {
+const buildLimiter = ({
+  windowMs,
+  max,
+  message,
+  keyGenerator,
+  skipSuccessfulRequests = false,
+}) => {
   const opts = {
     windowMs,
     max,
@@ -23,41 +29,19 @@ const buildLimiter = ({ windowMs, max, message, keyGenerator, skip }) => {
     standardHeaders: true,
     legacyHeaders: false,
     skipFailedRequests: false,
-    skipSuccessfulRequests: false,
-    // ⭐ Trust proxy — for correct IP detection behind proxy
-    validate: {
-      trustProxy: false,
-    },
+    skipSuccessfulRequests,
   };
 
   if (keyGenerator) opts.keyGenerator = keyGenerator;
-  if (skip) opts.skip = skip;
-
-  // ⭐ Log rate limit hits
-  opts.handler = (req, res, next, options) => {
-    logWarn('Rate limit hit', {
-      ip: req.ip,
-      userId: req.user?.id,
-      path: req.path,
-      method: req.method,
-    });
-    res.status(options.statusCode).json(options.message);
-  };
 
   return rateLimit(opts);
 };
 
 // ============================================
-// ⭐ SAFE Key generator
-// Uses userId if available (after auth), otherwise IP
+// Key generator: user id if authenticated, else IP
 // ============================================
 const userOrIpKey = (req) => {
-  // If authenticated (auth middleware ran)
-  if (req.user?.id) {
-    return `user:${req.user.id}`;
-  }
-
-  // Fall back to IP (using express proxy settings)
+  if (req.user?.id) return `user:${req.user.id}`;
   return `ip:${req.ip}`;
 };
 
@@ -68,39 +52,37 @@ const limiter = buildLimiter({
   windowMs: config.RATE_LIMIT_WINDOW * 60 * 1000,
   max: config.RATE_LIMIT_MAX,
   message: 'Too many requests, please try again later.',
-  keyGenerator: userOrIpKey,
 });
 
 // ============================================
-// Auth limiter (stricter — IP-based only)
+// Auth limiter
+// ✅ Successful logins do NOT consume quota
+// ✅ Dev: loose (200), Prod: strict (10 per 15 min)
 // ============================================
-// Auth endpoints run BEFORE authentication, so must be IP-based
 const authLimiter = buildLimiter({
   windowMs: 15 * 60 * 1000,
-  max: config.AUTH_RATE_LIMIT_MAX,
+  max: config.IS_PRODUCTION ? 10 : 200,
   message: 'Too many authentication attempts, please try again later.',
-  // ⭐ IP-only because user not yet authenticated
-  keyGenerator: (req) => `auth:${req.ip}`,
+  skipSuccessfulRequests: true,
 });
 
 // ============================================
-// OTP limiter (very strict)
+// OTP limiter (very strict in prod)
 // ============================================
 const otpLimiter = buildLimiter({
-  windowMs: 60 * 60 * 1000,
-  max: 10,
+  windowMs: 60 * 60 * 1000, // 1 hour
+  max: config.IS_PRODUCTION ? 10 : 100,
   message: 'Too many OTP requests, please try again after an hour.',
-  keyGenerator: (req) => `otp:${req.ip}`,
+  skipSuccessfulRequests: false,
 });
 
 // ============================================
-// API limiter (short window)
+// API limiter (per minute)
 // ============================================
 const apiLimiter = buildLimiter({
   windowMs: 60 * 1000,
   max: 100,
   message: 'Too many API requests, please slow down.',
-  keyGenerator: userOrIpKey,
 });
 
 // ============================================
@@ -110,31 +92,10 @@ const uploadLimiter = buildLimiter({
   windowMs: 60 * 1000,
   max: 10,
   message: 'Too many uploads, please try again later.',
-  keyGenerator: userOrIpKey,
 });
 
 // ============================================
-// Message limiter (chat spam prevention)
-// ============================================
-const messageLimiter = buildLimiter({
-  windowMs: 60 * 1000,
-  max: 30,
-  message: 'Too many messages, please slow down.',
-  keyGenerator: userOrIpKey,
-});
-
-// ============================================
-// Call limiter (call spam prevention)
-// ============================================
-const callLimiter = buildLimiter({
-  windowMs: 60 * 1000,
-  max: 5,
-  message: 'Too many call attempts, please wait.',
-  keyGenerator: userOrIpKey,
-});
-
-// ============================================
-// Custom limiter factory
+// Create generic limiter (for custom use)
 // ============================================
 const createLimiter = (
   windowMinutes = 15,
@@ -145,20 +106,14 @@ const createLimiter = (
     windowMs: windowMinutes * 60 * 1000,
     max: maxRequests,
     message: msg,
-    keyGenerator: userOrIpKey,
   });
 
-// ============================================
-// Exports
-// ============================================
 module.exports = {
   limiter,
   authLimiter,
   otpLimiter,
   apiLimiter,
   uploadLimiter,
-  messageLimiter,
-  callLimiter,
   createLimiter,
   userOrIpKey,
 };
