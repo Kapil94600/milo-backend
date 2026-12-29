@@ -1,15 +1,15 @@
 // ============================================
-// Call Socket Handlers — FIXED + Debug Logging
+// Call Socket Handlers — V3 (25s timeout)
 // File: src/socket/call.socket.js
 // ============================================
 
-console.log('🚀 CALL_SOCKET_V2_LOADED - timestamp:', new Date().toISOString());
+console.log('CALL_SOCKET_V3_LOADED - timestamp:', new Date().toISOString());
 
 const CallService = require('../services/call.service');
 const { logInfo, logError } = require('../utils/logger');
 const { SOCKET_EVENTS, CallStatus } = require('../common/constants');
 
-const MISSED_TIMEOUT_MS = 30000;
+const MISSED_TIMEOUT_MS = 25000;
 const pendingMissTimers = new Map();
 
 const registerCallHandlers = (io, socket, helpers = {}) => {
@@ -17,14 +17,11 @@ const registerCallHandlers = (io, socket, helpers = {}) => {
   const user = socket.data.user;
   const { getUserSocketId } = helpers;
 
-  // ============================================
-  // INITIATE CALL
-  // ============================================
   socket.on(SOCKET_EVENTS.CALL_INITIATE, async (data) => {
     try {
       const { receiverId, type = 'VOICE', quality = 'MEDIUM' } = data || {};
 
-      logInfo(`📞 CALL_INITIATE received`, {
+      logInfo(`CALL_INITIATE received`, {
         callerId: userId,
         receiverId,
         type,
@@ -40,26 +37,26 @@ const registerCallHandlers = (io, socket, helpers = {}) => {
 
       const receiverSocketId = getUserSocketId(receiverId);
 
-      if (!receiverSocketId) {
-        logInfo(`📞 Receiver offline: ${receiverId}`);
-        await CallService.endCall(call.id, userId);
+      if (receiverSocketId) {
+        const incomingEvent =
+          type === 'VIDEO'
+            ? SOCKET_EVENTS.CALL_VIDEO_INCOMING
+            : SOCKET_EVENTS.CALL_VOICE_INCOMING;
+
+        io.to(receiverSocketId).emit(incomingEvent, {
+          callId: call.id,
+          callerId: userId,
+          callerName: user.name,
+          callerImage: user.profileImage,
+          type,
+          quality,
+        });
+
+        logInfo(`Incoming event sent to receiver: ${receiverId}`);
+      } else {
+        logInfo(`Receiver offline (will timeout): ${receiverId}`);
         socket.emit(SOCKET_EVENTS.CALL_USER_OFFLINE, { callId: call.id });
-        return;
       }
-
-      const incomingEvent =
-        type === 'VIDEO'
-          ? SOCKET_EVENTS.CALL_VIDEO_INCOMING
-          : SOCKET_EVENTS.CALL_VOICE_INCOMING;
-
-      io.to(receiverSocketId).emit(incomingEvent, {
-        callId: call.id,
-        callerId: userId,
-        callerName: user.name,
-        callerImage: user.profileImage,
-        type,
-        quality,
-      });
 
       socket.emit(SOCKET_EVENTS.CALL_INITIATED, {
         callId: call.id,
@@ -67,33 +64,39 @@ const registerCallHandlers = (io, socket, helpers = {}) => {
         type,
         quality,
         coinRate: call.coinRate,
+        receiverOffline: !receiverSocketId,
       });
 
+      // ✅ ALWAYS set 25s timeout
       const timer = setTimeout(async () => {
         try {
+          logInfo(`Timeout fired for call: ${call.id}`);
           const c = await CallService.markAsMissed(call.id);
+          logInfo(`markAsMissed result: ${c?.status}`);
+
           if (c && c.status === CallStatus.MISSED) {
+            logInfo(`Call ${call.id} timed out — marked as missed`);
             socket.emit(SOCKET_EVENTS.CALL_MISSED, { callId: call.id });
-            io.to(receiverSocketId).emit(SOCKET_EVENTS.CALL_MISSED, {
-              callId: call.id,
-            });
+
+            if (receiverSocketId) {
+              io.to(receiverSocketId).emit(SOCKET_EVENTS.CALL_MISSED, {
+                callId: call.id,
+              });
+            }
           }
         } catch (e) {
-          console.log('🔴 MISSED TIMER ERROR:', e?.message || e);
+          console.log('MISSED TIMER ERROR:', e?.message || e);
+          console.log('STACK:', e?.stack);
         }
         pendingMissTimers.delete(call.id);
       }, MISSED_TIMEOUT_MS);
 
       pendingMissTimers.set(call.id, timer);
-
-      logInfo(`✅ Call initiated via socket: ${call.id}`);
+      logInfo(`Call initiated via socket: ${call.id}`);
     } catch (error) {
-      // ✅ DEBUG LOGS — Render me actual error dikhega
-      console.log('🔴 CALL_INITIATE ERROR:', error?.message || error);
-      console.log('🔴 STACK:', error?.stack);
-      console.log('🔴 CALLER:', userId, '→ RECEIVER:', data?.receiverId);
-      console.log('🔴 TYPE:', data?.type, 'QUALITY:', data?.quality);
-      console.log('🔴 ERROR CODE:', error?.code, 'STATUS:', error?.statusCode);
+      console.log('CALL_INITIATE ERROR:', error?.message || error);
+      console.log('STACK:', error?.stack);
+      console.log('CALLER:', userId, '-> RECEIVER:', data?.receiverId);
 
       logError(error, {
         context: 'CALL_INITIATE',
@@ -108,9 +111,6 @@ const registerCallHandlers = (io, socket, helpers = {}) => {
     }
   });
 
-  // ============================================
-  // ACCEPT CALL
-  // ============================================
   socket.on(SOCKET_EVENTS.CALL_ACCEPT, async (data) => {
     try {
       const { callId, callerId } = data || {};
@@ -130,17 +130,14 @@ const registerCallHandlers = (io, socket, helpers = {}) => {
         });
       }
 
-      logInfo(`✅ Call accepted via socket: ${callId}`);
+      logInfo(`Call accepted via socket: ${callId}`);
     } catch (error) {
-      console.log('🔴 CALL_ACCEPT ERROR:', error?.message || error);
+      console.log('CALL_ACCEPT ERROR:', error?.message || error);
       logError(error, { context: 'CALL_ACCEPT', userId, callId: data?.callId });
       socket.emit(SOCKET_EVENTS.ERROR, { message: error.message });
     }
   });
 
-  // ============================================
-  // REJECT CALL
-  // ============================================
   socket.on(SOCKET_EVENTS.CALL_REJECT, async (data) => {
     try {
       const { callId, callerId } = data || {};
@@ -162,15 +159,12 @@ const registerCallHandlers = (io, socket, helpers = {}) => {
 
       logInfo(`Call rejected via socket: ${callId}`);
     } catch (error) {
-      console.log('🔴 CALL_REJECT ERROR:', error?.message || error);
+      console.log('CALL_REJECT ERROR:', error?.message || error);
       logError(error, { context: 'CALL_REJECT', userId, callId: data?.callId });
       socket.emit(SOCKET_EVENTS.ERROR, { message: error.message });
     }
   });
 
-  // ============================================
-  // END CALL
-  // ============================================
   socket.on(SOCKET_EVENTS.CALL_END, async (data) => {
     try {
       const { callId, targetUserId } = data || {};
@@ -201,15 +195,12 @@ const registerCallHandlers = (io, socket, helpers = {}) => {
 
       logInfo(`Call ended via socket: ${callId}`);
     } catch (error) {
-      console.log('🔴 CALL_END ERROR:', error?.message || error);
+      console.log('CALL_END ERROR:', error?.message || error);
       logError(error, { context: 'CALL_END', userId, callId: data?.callId });
       socket.emit(SOCKET_EVENTS.ERROR, { message: error.message });
     }
   });
 
-  // ============================================
-  // CANCEL CALL
-  // ============================================
   socket.on(SOCKET_EVENTS.CALL_CANCEL, async (data) => {
     try {
       const { callId, receiverId } = data || {};
@@ -229,14 +220,11 @@ const registerCallHandlers = (io, socket, helpers = {}) => {
         });
       }
     } catch (error) {
-      console.log('🔴 CALL_CANCEL ERROR:', error?.message || error);
+      console.log('CALL_CANCEL ERROR:', error?.message || error);
       logError(error, { context: 'CALL_CANCEL', userId, callId: data?.callId });
     }
   });
 
-  // ============================================
-  // WEBRTC SIGNALING
-  // ============================================
   socket.on(SOCKET_EVENTS.WEBRTC_OFFER, (data) => {
     const { targetUserId, offer, callId } = data || {};
     const targetSocketId = getUserSocketId(targetUserId);
