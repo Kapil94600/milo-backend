@@ -1,5 +1,5 @@
 // ============================================
-// Call Service — Complete
+// Call Service — Complete (endCall INITIATED fix)
 // File: src/services/call.service.js
 // ============================================
 
@@ -31,9 +31,7 @@ try {
   if (enums.CallStatus) CallStatus = enums.CallStatus;
   if (enums.CallType) CallType = enums.CallType;
   if (enums.PaymentStatus) PaymentStatus = enums.PaymentStatus;
-} catch (e) {
-  console.log('Could not load enums, using defaults');
-}
+} catch (e) {}
 
 const DEFAULT_VOICE_RATE = 10;
 const DEFAULT_VIDEO_RATE = 20;
@@ -66,16 +64,9 @@ class CallService {
     return { voiceRate, videoRate, minCoinsForVideo };
   }
 
-  static async initiateCall(
-    callerId,
-    receiverId,
-    type = CallType.VOICE,
-    quality = 'MEDIUM'
-  ) {
+  static async initiateCall(callerId, receiverId, type = CallType.VOICE, quality = 'MEDIUM') {
     if (!receiverId) throw AppError.badRequest('Receiver ID required');
-    if (callerId === receiverId) {
-      throw AppError.badRequest('Cannot call yourself');
-    }
+    if (callerId === receiverId) throw AppError.badRequest('Cannot call yourself');
 
     const receiver = await prisma.user.findUnique({ where: { id: receiverId } });
     if (!receiver || !receiver.isActive || receiver.deletedAt) {
@@ -98,19 +89,11 @@ class CallService {
 
     const wallet = await WalletService.getWallet(callerId);
     if (wallet.coins < coinRate) {
-      throw AppError.badRequest(
-        `Insufficient coins. Need ${coinRate}, have ${wallet.coins}`
-      );
+      throw AppError.badRequest(`Insufficient coins. Need ${coinRate}, have ${wallet.coins}`);
     }
 
-    if (
-      type === CallType.VIDEO &&
-      rates.minCoinsForVideo > 0 &&
-      wallet.coins < rates.minCoinsForVideo
-    ) {
-      throw AppError.badRequest(
-        `Minimum ${rates.minCoinsForVideo} coins required for video call`
-      );
+    if (type === CallType.VIDEO && rates.minCoinsForVideo > 0 && wallet.coins < rates.minCoinsForVideo) {
+      throw AppError.badRequest(`Minimum ${rates.minCoinsForVideo} coins required for video call`);
     }
 
     const activeCall = await prisma.call.findFirst({
@@ -149,12 +132,8 @@ class CallService {
   static async acceptCall(callId, userId) {
     const call = await prisma.call.findUnique({ where: { id: callId } });
     if (!call || call.deletedAt) throw AppError.notFound('Call not found');
-    if (call.receiverId !== userId) {
-      throw AppError.forbidden('Only receiver can accept');
-    }
-    if (call.status !== CallStatus.INITIATED) {
-      throw AppError.badRequest(`Cannot accept call in ${call.status} state`);
-    }
+    if (call.receiverId !== userId) throw AppError.forbidden('Only receiver can accept');
+    if (call.status !== CallStatus.INITIATED) throw AppError.badRequest(`Cannot accept call in ${call.status} state`);
 
     return prisma.call.update({
       where: { id: callId },
@@ -165,40 +144,24 @@ class CallService {
   static async rejectCall(callId, userId) {
     const call = await prisma.call.findUnique({ where: { id: callId } });
     if (!call || call.deletedAt) throw AppError.notFound('Call not found');
-    if (call.receiverId !== userId) {
-      throw AppError.forbidden('Only receiver can reject');
-    }
-    if (call.status !== CallStatus.INITIATED) {
-      throw AppError.badRequest('Call already handled');
-    }
+    if (call.receiverId !== userId) throw AppError.forbidden('Only receiver can reject');
+    if (call.status !== CallStatus.INITIATED) throw AppError.badRequest('Call already handled');
 
     return prisma.call.update({
       where: { id: callId },
-      data: {
-        status: CallStatus.REJECTED,
-        endedAt: new Date(),
-        endedById: userId,
-      },
+      data: { status: CallStatus.REJECTED, endedAt: new Date(), endedById: userId },
     });
   }
 
   static async cancelCall(callId, userId) {
     const call = await prisma.call.findUnique({ where: { id: callId } });
     if (!call || call.deletedAt) throw AppError.notFound('Call not found');
-    if (call.callerId !== userId) {
-      throw AppError.forbidden('Only caller can cancel');
-    }
-    if (call.status !== CallStatus.INITIATED) {
-      throw AppError.badRequest('Call already answered or ended');
-    }
+    if (call.callerId !== userId) throw AppError.forbidden('Only caller can cancel');
+    if (call.status !== CallStatus.INITIATED) throw AppError.badRequest('Call already answered or ended');
 
     return prisma.call.update({
       where: { id: callId },
-      data: {
-        status: CallStatus.CANCELLED,
-        endedAt: new Date(),
-        endedById: userId,
-      },
+      data: { status: CallStatus.CANCELLED, endedAt: new Date(), endedById: userId },
     });
   }
 
@@ -223,6 +186,13 @@ class CallService {
       throw AppError.forbidden('Not authorized');
     }
 
+    // ✅ FIX: If still INITIATED → treat as missed (not connected)
+    if (call.status === CallStatus.INITIATED) {
+      logInfo(`Call ended while INITIATED — marking as MISSED: ${callId}`);
+      return this.markAsMissed(callId);
+    }
+
+    // Already final
     if (
       [
         CallStatus.ENDED,
@@ -240,44 +210,32 @@ class CallService {
     let rawCost = 0;
 
     if (call.status === CallStatus.CONNECTED && call.startedAt) {
-      durationSec = Math.max(
-        1,
-        Math.round((Date.now() - new Date(call.startedAt).getTime()) / 1000)
-      );
+      durationSec = Math.max(1, Math.round((Date.now() - new Date(call.startedAt).getTime()) / 1000));
       minutes = Math.max(1, Math.ceil(durationSec / 60));
       rawCost = minutes * (call.coinRate || 0);
     }
 
-    const girlPercent = await this.getSettingNumber(
-      'CHAT_GIRL_EARNING_PERCENT',
-      DEFAULT_GIRL_PERCENT
-    );
+    const girlPercent = await this.getSettingNumber('CHAT_GIRL_EARNING_PERCENT', DEFAULT_GIRL_PERCENT);
 
     const result = await prisma.$transaction(async (tx) => {
       let cost = 0;
 
       if (rawCost > 0) {
-        const callerWallet = await tx.wallet.findUnique({
-          where: { userId: call.callerId },
-        });
+        const callerWallet = await tx.wallet.findUnique({ where: { userId: call.callerId } });
         const available = callerWallet?.coins || 0;
         cost = Math.min(available, rawCost);
 
         if (cost > 0) {
           const updatedCaller = await tx.wallet.update({
             where: { userId: call.callerId },
-            data: {
-              coins: { decrement: cost },
-              totalSpent: { increment: cost },
-            },
+            data: { coins: { decrement: cost }, totalSpent: { increment: cost } },
           });
 
           await tx.transaction.create({
             data: {
               userId: call.callerId,
               type: 'DEBIT',
-              category:
-                call.type === CallType.VIDEO ? 'VIDEO_CALL' : 'VOICE_CALL',
+              category: call.type === CallType.VIDEO ? 'VIDEO_CALL' : 'VOICE_CALL',
               amount: 0,
               coins: cost,
               description: `${call.type} call (${minutes} min)`,
@@ -294,15 +252,8 @@ class CallService {
           if (receiverCoins > 0) {
             const updatedReceiver = await tx.wallet.upsert({
               where: { userId: call.receiverId },
-              update: {
-                coins: { increment: receiverCoins },
-                totalEarned: { increment: receiverCoins },
-              },
-              create: {
-                userId: call.receiverId,
-                coins: receiverCoins,
-                totalEarned: receiverCoins,
-              },
+              update: { coins: { increment: receiverCoins }, totalEarned: { increment: receiverCoins } },
+              create: { userId: call.receiverId, coins: receiverCoins, totalEarned: receiverCoins },
             });
 
             await tx.transaction.create({
@@ -329,10 +280,7 @@ class CallService {
 
           await tx.user.update({
             where: { id: call.callerId },
-            data: {
-              totalCoins: { decrement: cost },
-              totalCalls: { increment: 1 },
-            },
+            data: { totalCoins: { decrement: cost }, totalCalls: { increment: 1 } },
           });
         }
       }
@@ -350,16 +298,11 @@ class CallService {
       });
     });
 
-    logInfo(
-      `Call ended: ${callId}, duration=${durationSec}s, cost=${result.cost}`
-    );
+    logInfo(`Call ended: ${callId}, duration=${durationSec}s, cost=${result.cost}`);
     return result;
   }
 
-  static async getCallHistory(
-    userId,
-    { page = 1, limit = 20, type, status } = {}
-  ) {
+  static async getCallHistory(userId, { page = 1, limit = 20, type, status } = {}) {
     const where = {
       OR: [{ callerId: userId }, { receiverId: userId }],
       deletedAt: null,
@@ -405,14 +348,8 @@ class CallService {
 
   static async getMissedCalls(userId) {
     return prisma.call.findMany({
-      where: {
-        receiverId: userId,
-        status: CallStatus.MISSED,
-        deletedAt: null,
-      },
-      include: {
-        caller: { select: { id: true, name: true, profileImage: true } },
-      },
+      where: { receiverId: userId, status: CallStatus.MISSED, deletedAt: null },
+      include: { caller: { select: { id: true, name: true, profileImage: true } } },
       orderBy: { createdAt: 'desc' },
       take: 50,
     });
@@ -420,21 +357,10 @@ class CallService {
 
   static async getCallStats(userId) {
     const [total, outgoing, incoming, missed, agg] = await Promise.all([
-      prisma.call.count({
-        where: {
-          OR: [{ callerId: userId }, { receiverId: userId }],
-          deletedAt: null,
-        },
-      }),
+      prisma.call.count({ where: { OR: [{ callerId: userId }, { receiverId: userId }], deletedAt: null } }),
       prisma.call.count({ where: { callerId: userId, deletedAt: null } }),
       prisma.call.count({ where: { receiverId: userId, deletedAt: null } }),
-      prisma.call.count({
-        where: {
-          receiverId: userId,
-          status: CallStatus.MISSED,
-          deletedAt: null,
-        },
-      }),
+      prisma.call.count({ where: { receiverId: userId, status: CallStatus.MISSED, deletedAt: null } }),
       prisma.call.aggregate({
         where: { callerId: userId, deletedAt: null },
         _sum: { duration: true, cost: true },
@@ -455,11 +381,7 @@ class CallService {
     const wallet = await WalletService.getWallet(userId);
     const rates = await this.getCallRates();
     const minRequired = rates.minCoinsForVideo || DEFAULT_MIN_COINS_VIDEO;
-    return {
-      eligible: wallet.coins >= minRequired,
-      coins: wallet.coins,
-      minRequired,
-    };
+    return { eligible: wallet.coins >= minRequired, coins: wallet.coins, minRequired };
   }
 
   static async getCallById(callId, userId) {
@@ -483,7 +405,6 @@ class CallService {
     if (call.callerId !== userId && call.receiverId !== userId) {
       throw AppError.forbidden('Not authorized');
     }
-
     return prisma.call.update({
       where: { id: callId },
       data: { recordingUrl: url, recordingSize: size || null },
@@ -496,13 +417,7 @@ class CallService {
       await prisma.setting.upsert({
         where: { key },
         update: { value },
-        create: {
-          key,
-          value,
-          type: 'NUMBER',
-          category: 'CALLS',
-          description: key,
-        },
+        create: { key, value, type: 'NUMBER', category: 'CALLS', description: key },
       });
     };
 
